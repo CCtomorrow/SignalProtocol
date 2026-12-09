@@ -99,9 +99,9 @@
 | `7` | `Rwnd` | 1 B | `uint8` | 接收端当前剩余可用接收窗口（单位：帧，0~255），任意下行/上行帧均可顺路捎带流控信息 |
 | `8..11` | `Seq` | 4 B | `uint32` | 在 `DATA` 帧中为发送序号；在纯 `ACK` 帧中为累积确认号 `rcv_nxt` |
 | `12..13` | `Payload Len` | 2 B | `uint16` | 有效负载字节数 `Len`（不含 16B 帧头和 4B 尾部 CRC32） |
-| `14..15` | `Hdr CRC16` | 2 B | `uint16` | 针对前 14 字节（`0..13`）计算的 **CRC-16/CCITT** |
+| `14..15` | `Hdr CRC16` | 2 B | `uint16` | 针对前 14 字节（`0..13`）计算的 **CRC-16/CCITT-FALSE**（`poly=0x1021, init=0xFFFF, refIn=false, refOut=false, xorOut=0x0000`，`"123456789" -> 0x29B1`） |
 | `16..(16+Len-1)` | `Payload` | `Len` B | `bytes` | 有效负载；`Len == 0` 时省略 |
-| `(16+Len)..(16+Len+3)` | `Payload CRC32` | 4 B | `uint32` | 仅当 `Len > 0` 时存在，针对 `Payload` 计算的 **CRC-32 (IEEE 802.3)** |
+| `(16+Len)..(16+Len+3)` | `Payload CRC32` | 4 B | `uint32` | 仅当 `Len > 0` 时存在，针对 `Payload` 计算的 **CRC-32/IEEE 802.3**（`"123456789" -> 0xCBF43926`） |
 
 #### 3.2.1 `Type` 帧类型枚举（低 4 位）
 
@@ -188,7 +188,7 @@
 ### 4.6 会话重启、`Session ID` 隔离与握手载荷
 
 - 任意一端发生异常掉电重启，`Seq` 会重新从 `0`（或初始值）开始。
-- 双方在连接建立时通过 `SYN` / `SYN_ACK` 交换新的随机/递增 `Session ID`；若收到携带旧 `Session ID` 的延迟残包直接丢弃，若收到对端新会话握手请求则平滑重置本地接收窗口与通道状态。
+- 双方在连接建立时通过 `SYN` / `SYN_ACK` 交换并确认会话标识：`Session ID` 由 `SYN` 发起方生成非零随机 `uint16`（`1..65535`），`SYN_ACK` 响应方原样回填确认并沿用。若收到携带旧 `Session ID` 的延迟残包直接丢弃，若收到对端新会话握手请求则平滑重置本地接收窗口与通道状态。
 - **`SYN` / `SYN_ACK` 握手载荷（12 字节，全小端序）**：
 
 | 偏移 | 字段 | 长度 | 类型 | 说明 |
@@ -263,6 +263,7 @@ SDK 原生内置业务消息头，放在 **L3 完整消息的最前面**（每�
 | `0x13` | `CHUNK_ACK` | `Ch1` | `transfer_id(4B)` + `chunk_idx(4B)` + `result(1B: OK / RETRY / ABORT)` |
 | `0x14` | `FILE_FINISH` | `Ch1` | `transfer_id(4B)` |
 | `0x15` | `FILE_DONE` | `Ch1` | `transfer_id(4B)` + `result(1B: OK / HASH_ERR)` |
+| `0x16` | `FILE_DATA` | `Ch2` | 复用 8 B L4 头（`MsgType=0x16, Status=0, CmdID=0, ReqID=transfer_id`）+ `chunk_idx(4B)` + `chunk_offset(4B)` + `raw_bytes` |
 
 #### 6.2.2 传输交互时序
 

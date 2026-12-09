@@ -108,31 +108,30 @@
 
 ### 工程基线
 
-- **仓库目录结构：** `[TODO: 随代码落地补充 core/、adapters/、tests/ 等目录职责；当前仓库仅包含 docs/protocol-design.md]`
-- **语言与工具链基线：** Phase 1：OpenJDK 21（`java` / `javac 21`，零外部运行时依赖；采用标准 `java/pom.xml` 目录兼容 IDEA，本机未安装 `mvn` / `gradle` CLI 时直接使用 `javac` / `java` 编译运行）；Phase 2：C/C++ 工具链待补充。
-- **版本控制：** 使用 `[TODO: git]`，默认远端分支 `[TODO: origin master / origin main]`（当前尚未初始化仓库）
+- **仓库目录结构：**
+  - `docs/`：协议设计规范（`docs/protocol-design.md`）
+  - `vectors/`：跨端二进制测试向量（`vectors/protocol-vectors.json`）
+  - `java/`：Java 21 Gradle Wrapper 黄金参考实现（`com.signalprotocol.log / l1 / l2 / l3 / l4 / transport`）
+- **语言与工具链基线：** Phase 1：OpenJDK 21 + Gradle Wrapper 9.8.2（`java/gradlew.bat`，运行时零外部依赖，测试仅用 `junit:4.13.2`）；Phase 2：C/C++ 工具链待补充。
+- **版本控制：** 使用 `git`，默认远端分支 `origin main`（`https://github.com/CCtomorrow/SignalProtocol.git`）
 
 | 操作 | 命令 |
 |------|------|
-| 状态 | `[TODO: git status]` |
-| 差异 | `[TODO: git diff]` |
-| 提交 | `[TODO: git commit -m "..."]` |
-| 更新/拉取 | `[TODO: git pull]` |
-| 添加文件 | `[TODO: git add ...]` |
-| 回退 | `[TODO: git restore ...]` |
+| 状态 | `git status` |
+| 差异 | `git diff` |
+| 提交 | `git commit -m "..."` |
+| 更新/拉取 | `git pull` |
+| 添加文件 | `git add ...` |
+| 回退 | `git restore ...` |
 
 - **构建 & 运行：**
 
 | 目标 | 命令 |
 |------|------|
-| 安装依赖 | `[TODO]` |
-| 开发启动 | `[TODO]` |
-| 构建 | `[TODO]` |
-| 类型检查 | `[TODO]` |
-| Lint | `[TODO]` |
-| 单元测试 | `[TODO]` |
-| 跨端/集成测试 | `[TODO]` |
-| 清理 | `[TODO]` |
+| 构建 | `cd java && .\gradlew.bat build` |
+| 单元测试与向量生成 | `cd java && .\gradlew.bat test` |
+| 离线全量重跑测试 | `cd java && .\gradlew.bat test --rerun-tasks --offline` |
+| 清理 | `cd java && .\gradlew.bat clean` |
 
 ### 架构边界与协议约定
 
@@ -142,7 +141,7 @@
   - **L2 可靠传输层：** 按 `ChID` 独立维护发送序号与滑动窗口；UART / USB HID / 经典蓝牙 / UDP 启用 `FULL_ARQ`（累积 ACK + 64-bit SACK + 零窗口探测 + 动态 RTO）；TCP 握手自动切换 `TCP_LIGHT` 模式（禁用 L2 单帧超时重传并强制设置 `TCP_NODELAY`），严禁在 TCP 上叠加短超时重传；幂等去重时重复帧绝不重复提交上层，但必须回执最新 ACK。
   - **L3 消息与通道层：** 严格按通道优先级抢占调度（`Ch0` 控制/心跳 > `Ch1` 普通 RPC/长数据 > `Ch2` 大文件流），复用 `FRAG_START` / `FRAG_END` 完成长消息分片重组并限制 `max_msg_size`；不可靠帧（QoS 0）限单帧不拆片，可靠多帧仅首帧前置 4 B 小端 `total_len (uint32)`（单帧 0 额外开销），严禁让大文件流阻塞 `Ch0` 控制指令。
   - **L4 应用业务层：** 内置 8 字节小端 RPC/Push 消息头（`MsgType | Status | CmdID | ReqID`），提供 `request()` / `push()` / `sendFile()`；数百 MB 大文件聚焦单向、单文件串行传输，采用 Macro-Chunk（`.part` + `.meta`）分块校验（`CHUNK_CHECK` CRC32）与整文件 SHA-256 终验，禁止在内存中拼装整文件。
-- **统一日志实现：** `[TODO: 明确核心层回调与各语言上层 Logger 封装]`
+- **统一日志实现：** Java 端核心层（`l1`/`l2`/`l3`/`l4`）仅通过 `com.signalprotocol.log.ProtocolLogger` 回调输出日志；外层 `transport` 与测试代码统一使用 `com.signalprotocol.log.SpLogger`（基于 `java.util.logging.Logger`），禁止业务代码直调 `System.out.println` 等裸输出。
 - **字节序与编码约定：** 协议线格式统一采用**小端序（Little-Endian）**，帧头校验采用 `CRC-16/CCITT`，负载校验采用 `CRC-32 (IEEE 802.3)`；`Flags` 预留位（`bit 4..7`）必须填 `0`，跨端实现必须与 [`docs/protocol-design.md`](docs/protocol-design.md) 保持字节级 1:1 一致。
 
 ### 已确认的现状（不要主动改动）
@@ -154,5 +153,5 @@
 
 - **协议兼容性与变更边界：** 任何涉及 L1 帧格式、L2 ACK/SACK 语义、L3 分片规则或 L4 RPC 头与文件握手消息的修改，必须同步更新 [`docs/protocol-design.md`](docs/protocol-design.md) 与跨端二进制测试向量；不得破坏 `Session ID` 隔离与 `Hdr CRC16` 断流重同步保证。
 - **项目专有验证：**
-  - 核心状态机 / 编解码变更：`[TODO: 运行 Sans-I/O 单元测试，覆盖粘包半包、误码重同步、乱序/丢包/重复帧、零窗口死锁探测及跨端测试向量对测]`
-  - 介质 Adapter 变更：`[TODO: 运行回环/Mock 链路测试或实测串口/USB HID/蓝牙/TCP/UDP 对测；未连接真实硬件设备时须如实说明]`
+  - 核心状态机 / 编解码变更：`cd java && .\gradlew.bat test`（覆盖粘包半包、误码重同步、乱序/丢包/重复帧、零窗口死锁探测、断点续传及 `vectors/protocol-vectors.json` 导出验证）
+  - 介质 Adapter 变更：`cd java && .\gradlew.bat test --tests com.signalprotocol.transport.NetworkIntegrationTest`（实测本地 UDP `FULL_ARQ` 与 TCP `TCP_LIGHT`；未连接真实串口/蓝牙/USB HID 硬件设备时须如实说明）
