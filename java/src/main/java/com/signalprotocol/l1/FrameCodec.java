@@ -12,33 +12,75 @@ public final class FrameCodec {
     }
 
     /**
+     * 原地将帧编码写入调用方复用的缓冲区，避免额外内存分配。
+     *
+     * @return 写入的总字节数（16 或 20 + payloadLen）
+     */
+    public static int encodeInto(
+            int version,
+            FrameType type,
+            int flags,
+            int sessionId,
+            int channelId,
+            int rwnd,
+            int seq,
+            byte[] payload,
+            int payloadOff,
+            int payloadLen,
+            byte[] dst,
+            int dstOff) {
+        Objects.requireNonNull(type, "type");
+        Objects.requireNonNull(dst, "dst");
+        if (payloadLen < 0 || payloadLen > 0xFFFF) {
+            throw new IllegalArgumentException("payloadLen 越界: " + payloadLen);
+        }
+        int totalLen = ProtocolConstants.HEADER_SIZE
+                + (payloadLen == 0 ? 0 : payloadLen + ProtocolConstants.TRAILER_CRC32_SIZE);
+        if (dstOff < 0 || dstOff + totalLen > dst.length) {
+            throw new IllegalArgumentException("目标缓冲区空间不足: need=" + totalLen);
+        }
+
+        dst[dstOff] = ProtocolConstants.MAGIC_0;
+        dst[dstOff + 1] = ProtocolConstants.MAGIC_1;
+        ByteCodec.writeU8(dst, dstOff + 2, ((version & 0x0F) << 4) | (type.code() & 0x0F));
+        ByteCodec.writeU8(dst, dstOff + 3, flags);
+        ByteCodec.writeU16Le(dst, dstOff + 4, sessionId);
+        ByteCodec.writeU8(dst, dstOff + 6, channelId);
+        ByteCodec.writeU8(dst, dstOff + 7, rwnd);
+        ByteCodec.writeU32Le(dst, dstOff + 8, seq & 0xFFFFFFFFL);
+        ByteCodec.writeU16Le(dst, dstOff + 12, payloadLen);
+
+        int hdrCrc = CrcUtils.crc16CcittFalse(dst, dstOff, 14);
+        ByteCodec.writeU16Le(dst, dstOff + 14, hdrCrc);
+
+        if (payloadLen > 0) {
+            System.arraycopy(payload, payloadOff, dst, dstOff + ProtocolConstants.HEADER_SIZE, payloadLen);
+            long payloadCrc = CrcUtils.crc32Ieee(payload, payloadOff, payloadLen);
+            ByteCodec.writeU32Le(dst, dstOff + ProtocolConstants.HEADER_SIZE + payloadLen, payloadCrc);
+        }
+        return totalLen;
+    }
+
+    /**
      * 将 {@link Frame} 编码为完整线格式字节数组（小端序）。
      */
     public static byte[] encode(Frame frame) {
         Objects.requireNonNull(frame, "frame");
         byte[] payload = frame.unsafePayloadView();
-        int len = payload.length;
-        int totalLen = frame.encodedLength();
-        byte[] out = new byte[totalLen];
-
-        out[0] = ProtocolConstants.MAGIC_0;
-        out[1] = ProtocolConstants.MAGIC_1;
-        ByteCodec.writeU8(out, 2, ((frame.version() & 0x0F) << 4) | (frame.type().code() & 0x0F));
-        ByteCodec.writeU8(out, 3, frame.flags());
-        ByteCodec.writeU16Le(out, 4, frame.sessionId());
-        ByteCodec.writeU8(out, 6, frame.channelId());
-        ByteCodec.writeU8(out, 7, frame.rwnd());
-        ByteCodec.writeU32Le(out, 8, frame.seq() & 0xFFFFFFFFL);
-        ByteCodec.writeU16Le(out, 12, len);
-
-        int hdrCrc = CrcUtils.crc16CcittFalse(out, 0, 14);
-        ByteCodec.writeU16Le(out, 14, hdrCrc);
-
-        if (len > 0) {
-            System.arraycopy(payload, 0, out, ProtocolConstants.HEADER_SIZE, len);
-            long payloadCrc = CrcUtils.crc32Ieee(payload, 0, len);
-            ByteCodec.writeU32Le(out, ProtocolConstants.HEADER_SIZE + len, payloadCrc);
-        }
+        byte[] out = new byte[frame.encodedLength()];
+        encodeInto(
+                frame.version(),
+                frame.type(),
+                frame.flags(),
+                frame.sessionId(),
+                frame.channelId(),
+                frame.rwnd(),
+                frame.seq(),
+                payload,
+                0,
+                payload.length,
+                out,
+                0);
         return out;
     }
 

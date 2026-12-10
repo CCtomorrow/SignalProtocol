@@ -126,13 +126,13 @@ public final class TcpTransport extends SignalTransportSession {
     }
 
     @Override
-    protected void writeBytes(byte[] bytes) throws IOException {
+    protected void writeBytes(byte[] buf, int off, int len) throws IOException {
         OutputStream targetOut = this.out;
         if (targetOut == null) {
             return;
         }
         synchronized (targetOut) {
-            targetOut.write(bytes);
+            targetOut.write(buf, off, len);
             targetOut.flush();
         }
     }

@@ -51,6 +51,25 @@ public class L1FrameTest {
         Assert.assertEquals(0xABCD, decodedData.sessionId());
         Assert.assertEquals(0x8000_0001, decodedData.seq());
         Assert.assertArrayEquals(body, decodedData.payload());
+
+        // 原地偏移编码复用缓冲区测试
+        byte[] txBuf = new byte[128];
+        int written = FrameCodec.encodeInto(
+                ProtocolConstants.PROTOCOL_VERSION,
+                FrameType.DATA,
+                dataFrame.flags(),
+                0xABCD,
+                ProtocolConstants.CH_MESSAGE,
+                128,
+                0x8000_0001,
+                body,
+                0,
+                body.length,
+                txBuf,
+                10);
+        Assert.assertEquals(encodedData.length, written);
+        Frame decodedInPlace = FrameCodec.decodeSingle(txBuf, 10, written, ProtocolConstants.DEFAULT_UDP_MAX_PAYLOAD);
+        Assert.assertArrayEquals(body, decodedInPlace.payload());
     }
 
     @Test

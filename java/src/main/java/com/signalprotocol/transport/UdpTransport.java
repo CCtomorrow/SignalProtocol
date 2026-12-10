@@ -91,15 +91,15 @@ public final class UdpTransport extends SignalTransportSession {
     }
 
     @Override
-    protected void writeBytes(byte[] bytes) throws IOException {
-        if (bytes.length > ProtocolConstants.DEFAULT_UDP_MAX_FRAME) {
-            logger.warn("UDP 出站帧超出 1200B 建议上限: " + bytes.length + " B");
+    protected void writeBytes(byte[] buf, int off, int len) throws IOException {
+        if (len > ProtocolConstants.DEFAULT_UDP_MAX_FRAME) {
+            logger.warn("UDP 出站帧超出 1200B 建议上限: " + len + " B");
         }
         SocketAddress target = remoteAddress;
         if (target == null) {
             return;
         }
-        DatagramPacket packet = new DatagramPacket(bytes, bytes.length, target);
+        DatagramPacket packet = new DatagramPacket(buf, off, len, target);
         socket.send(packet);
     }
 

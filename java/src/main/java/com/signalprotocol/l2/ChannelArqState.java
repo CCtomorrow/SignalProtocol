@@ -2,6 +2,7 @@ package com.signalprotocol.l2;
 
 import com.signalprotocol.l1.ByteCodec;
 import com.signalprotocol.l1.Frame;
+import com.signalprotocol.l1.FrameCodec;
 import com.signalprotocol.l1.FrameType;
 import com.signalprotocol.l1.ProtocolConstants;
 import com.signalprotocol.l3.MessageFragmenter;
@@ -9,51 +10,88 @@ import com.signalprotocol.l3.MessageReassembler;
 import com.signalprotocol.log.ProtocolLogger;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashMap;
-import java.util.Iterator;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.function.Consumer;
 
 /**
- * 单逻辑通道的 L2 可靠传输（ARQ / 滑动窗口 / SACK / 流控）与 L3 重组状态机。
+ * 单逻辑通道的 L2 可靠传输（64 槽位定长环形窗口 / SACK / 流控）与 L3 重组状态机。
+ * <p>
+ * 发送与乱序接收缓冲均采用固定大小 {@code Slot[64]} 环形数组（按 {@code seq & 63} 寻址），
+ * 零哈希表与临时集合分配，可直接 1:1 映射为 C/C++ 定长结构体数组。
  */
 public final class ChannelArqState {
 
-    private static final class InFlightEntry {
-        final int seq;
-        final Frame frame;
-        final long firstSentAtMs;
-        long lastSentAtMs;
+    /** 环形窗口大小（2 的幂，与 64-bit SACK 位图严格对齐） */
+    public static final int RING_SIZE = 64;
+    private static final int RING_MASK = RING_SIZE - 1;
+
+    private static final class SendSlot {
+        boolean active;
+        int seq;
+        int flags;
+        byte[] payload;
+        long firstSentAtMs;
         long rtoAtMs;
         int retries;
         boolean fastRetransmitted;
+        boolean retxPending;
 
-        InFlightEntry(int seq, Frame frame, long nowMs, long rtoMs) {
+        void set(int seq, int flags, byte[] payload, long nowMs, long rtoMs) {
+            this.active = true;
             this.seq = seq;
-            this.frame = frame;
+            this.flags = flags;
+            this.payload = payload;
             this.firstSentAtMs = nowMs;
-            this.lastSentAtMs = nowMs;
             this.rtoAtMs = nowMs + rtoMs;
+            this.retries = 0;
+            this.fastRetransmitted = false;
+            this.retxPending = false;
+        }
+
+        void clear() {
+            this.active = false;
+            this.payload = null;
+            this.retxPending = false;
+        }
+    }
+
+    private static final class RecvSlot {
+        boolean active;
+        int seq;
+        int flags;
+        byte[] payload;
+
+        void set(int seq, int flags, byte[] payload) {
+            this.active = true;
+            this.seq = seq;
+            this.flags = flags;
+            this.payload = payload;
+        }
+
+        void clear() {
+            this.active = false;
+            this.payload = null;
         }
     }
 
     private final int channelId;
+    private final LinkProfile profile;
+    private final RttEstimator rttEstimator;
     private final ProtocolLogger logger;
     private final MessageReassembler reassembler;
 
+    private final SendSlot[] sendRing = new SendSlot[RING_SIZE];
+    private final RecvSlot[] recvRing = new RecvSlot[RING_SIZE];
     private final Deque<MessageFragmenter.FragmentSlice> sendQueue = new ArrayDeque<>();
-    private final Deque<Frame> unreliableQueue = new ArrayDeque<>();
-    private final LinkedHashMap<Integer, InFlightEntry> inFlight = new LinkedHashMap<>();
-    private final Deque<Frame> retransmitQueue = new ArrayDeque<>();
-    private final Map<Integer, Frame> reorderBuf = new HashMap<>();
+    private final Deque<MessageFragmenter.FragmentSlice> unreliableQueue = new ArrayDeque<>();
+    private final byte[] ackScratch = new byte[8];
 
     private int nextSeq;
     private int sndUna;
+    private int inFlightCount;
+
     private int rcvNxt;
+    private int reorderCount;
     private int peerRwnd;
     private boolean receivePaused;
 
@@ -67,23 +105,37 @@ public final class ChannelArqState {
     private long fastRetransmits;
     private long duplicateFramesReceived;
 
-    public ChannelArqState(int channelId, ProtocolLogger logger, int initialPeerRwnd) {
+    public ChannelArqState(
+            int channelId,
+            LinkProfile profile,
+            RttEstimator rttEstimator,
+            ProtocolLogger logger,
+            int initialPeerRwnd) {
         this.channelId = channelId;
+        this.profile = profile;
+        this.rttEstimator = rttEstimator;
         this.logger = logger;
         this.reassembler = new MessageReassembler(channelId, logger);
         this.peerRwnd = initialPeerRwnd;
+        for (int i = 0; i < RING_SIZE; i++) {
+            this.sendRing[i] = new SendSlot();
+            this.recvRing[i] = new RecvSlot();
+        }
     }
 
     public void reset(int initialPeerRwnd) {
         sendQueue.clear();
         unreliableQueue.clear();
-        inFlight.clear();
-        retransmitQueue.clear();
-        reorderBuf.clear();
+        for (int i = 0; i < RING_SIZE; i++) {
+            sendRing[i].clear();
+            recvRing[i].clear();
+        }
         reassembler.reset();
         nextSeq = 0;
         sndUna = 0;
+        inFlightCount = 0;
         rcvNxt = 0;
+        reorderCount = 0;
         peerRwnd = initialPeerRwnd;
         receivePaused = false;
         ackImmediate = false;
@@ -92,22 +144,10 @@ public final class ChannelArqState {
         lastZeroWindowProbeMs = 0;
     }
 
-    public void enqueueSlices(List<MessageFragmenter.FragmentSlice> slices, boolean reliable, int sessionId, int localRwnd) {
-        if (!reliable) {
-            for (MessageFragmenter.FragmentSlice slice : slices) {
-                unreliableQueue.addLast(Frame.of(
-                        FrameType.DATA,
-                        slice.flags(),
-                        sessionId,
-                        channelId,
-                        localRwnd,
-                        nextSeq++,
-                        slice.payload()));
-            }
-            return;
-        }
+    public void enqueueSlices(java.util.List<MessageFragmenter.FragmentSlice> slices, boolean reliable) {
+        Deque<MessageFragmenter.FragmentSlice> target = reliable ? sendQueue : unreliableQueue;
         for (MessageFragmenter.FragmentSlice slice : slices) {
-            sendQueue.addLast(slice);
+            target.addLast(slice);
         }
     }
 
@@ -123,7 +163,7 @@ public final class ChannelArqState {
         if (receivePaused) {
             return 0;
         }
-        return Math.max(0, Math.min(255, localMaxWnd - reorderBuf.size()));
+        return Math.max(0, Math.min(255, localMaxWnd - reorderCount));
     }
 
     public void updatePeerRwnd(int rwnd) {
@@ -134,85 +174,119 @@ public final class ChannelArqState {
         return peerRwnd;
     }
 
-    public boolean hasPendingOutbound(int effectiveMaxWnd, TransportMode mode) {
-        if (!retransmitQueue.isEmpty() || !unreliableQueue.isEmpty()) {
-            return true;
-        }
-        if (sendQueue.isEmpty()) {
-            return false;
-        }
-        if (mode == TransportMode.TCP_LIGHT) {
-            return true;
-        }
-        int windowLimit = Math.min(effectiveMaxWnd, peerRwnd);
-        // 必须按 (nextSeq - sndUna) 限制序号跨度，防止 SACK 确认高序号帧后发端继续推高导致收端超窗丢帧
-        return ByteCodec.seqDiff(nextSeq, sndUna) < windowLimit;
-    }
-
     public boolean isBlockedByZeroWindow(TransportMode mode) {
         return mode == TransportMode.FULL_ARQ
                 && peerRwnd == 0
-                && (!sendQueue.isEmpty() || !inFlight.isEmpty());
+                && (!sendQueue.isEmpty() || inFlightCount > 0);
     }
 
-    public Frame pollNextOutbound(
+    /**
+     * 拉取并直接将下一帧待发数据编码写入 {@code outBuf}；无数据可发时返回 0。
+     */
+    public int pollNextOutboundInto(
             int sessionId,
             int localMaxWnd,
             int effectiveMaxWnd,
             TransportMode mode,
             long nowMs,
-            long currentRtoMs) {
+            byte[] outBuf) {
         int localRwnd = availableLocalRwnd(localMaxWnd);
 
-        // 1. 优先发送超时重传或 SACK 快速重传帧
-        Frame retx = retransmitQueue.pollFirst();
-        if (retx != null) {
-            framesRetransmitted++;
-            return Frame.of(
-                    retx.type(),
-                    retx.flags(),
-                    sessionId,
-                    channelId,
-                    localRwnd,
-                    retx.seq(),
-                    retx.unsafePayloadView());
+        // 1. 优先扫描环形窗口内待重传的帧（按序号从老到新）
+        if (mode == TransportMode.FULL_ARQ && inFlightCount > 0) {
+            int span = ByteCodec.seqDiff(nextSeq, sndUna);
+            for (int offset = 0; offset < span; offset++) {
+                int seq = sndUna + offset;
+                SendSlot slot = sendRing[seq & RING_MASK];
+                if (slot.active && slot.seq == seq && slot.retxPending) {
+                    slot.retxPending = false;
+                    framesRetransmitted++;
+                    return FrameCodec.encodeInto(
+                            ProtocolConstants.PROTOCOL_VERSION,
+                            FrameType.DATA,
+                            slot.flags | ProtocolConstants.FLAG_ACK_NOW,
+                            sessionId,
+                            channelId,
+                            localRwnd,
+                            slot.seq,
+                            slot.payload,
+                            0,
+                            slot.payload.length,
+                            outBuf,
+                            0);
+                }
+            }
         }
 
-        // 2. 不可靠 QoS 0 帧不受滑动窗口限制
-        Frame unreliable = unreliableQueue.pollFirst();
+        // 2. 不可靠 QoS 0 帧不占用可靠序号空间，也不受滑动窗口限制
+        MessageFragmenter.FragmentSlice unreliable = unreliableQueue.pollFirst();
         if (unreliable != null) {
             framesSent++;
-            return Frame.of(
-                    unreliable.type(),
+            byte[] payload = unreliable.payload();
+            return FrameCodec.encodeInto(
+                    ProtocolConstants.PROTOCOL_VERSION,
+                    FrameType.DATA,
                     unreliable.flags(),
                     sessionId,
                     channelId,
                     localRwnd,
-                    unreliable.seq(),
-                    unreliable.unsafePayloadView());
+                    0,
+                    payload,
+                    0,
+                    payload.length,
+                    outBuf,
+                    0);
         }
 
         // 3. 发送队列中的可靠帧
         if (sendQueue.isEmpty()) {
-            return null;
+            return 0;
         }
         if (mode == TransportMode.TCP_LIGHT) {
             MessageFragmenter.FragmentSlice slice = sendQueue.pollFirst();
             int seq = nextSeq++;
             framesSent++;
-            return Frame.of(FrameType.DATA, slice.flags(), sessionId, channelId, localRwnd, seq, slice.payload());
+            byte[] payload = slice.payload();
+            return FrameCodec.encodeInto(
+                    ProtocolConstants.PROTOCOL_VERSION,
+                    FrameType.DATA,
+                    slice.flags(),
+                    sessionId,
+                    channelId,
+                    localRwnd,
+                    seq,
+                    payload,
+                    0,
+                    payload.length,
+                    outBuf,
+                    0);
         }
 
-        int windowLimit = Math.min(effectiveMaxWnd, peerRwnd);
+        int windowLimit = Math.min(RING_SIZE, Math.min(effectiveMaxWnd, peerRwnd));
         if (ByteCodec.seqDiff(nextSeq, sndUna) >= windowLimit) {
-            return null;
+            return 0;
         }
+
         MessageFragmenter.FragmentSlice slice = sendQueue.pollFirst();
         int seq = nextSeq++;
-        Frame frame = Frame.of(FrameType.DATA, slice.flags(), sessionId, channelId, localRwnd, seq, slice.payload());
-        inFlight.put(seq, new InFlightEntry(seq, frame, nowMs, currentRtoMs));
+        byte[] payload = slice.payload();
+        SendSlot slot = sendRing[seq & RING_MASK];
+        slot.set(seq, slice.flags(), payload, nowMs, rttEstimator.rtoMs());
+        inFlightCount++;
         framesSent++;
-        return frame;
+        return FrameCodec.encodeInto(
+                ProtocolConstants.PROTOCOL_VERSION,
+                FrameType.DATA,
+                slice.flags(),
+                sessionId,
+                channelId,
+                localRwnd,
+                seq,
+                payload,
+                0,
+                payload.length,
+                outBuf,
+                0);
     }
 
     /**
@@ -222,14 +296,12 @@ public final class ChannelArqState {
             Frame frame,
             TransportMode mode,
             int localMaxWnd,
-            int maxMsgSize,
-            int delayedAckCount,
             long nowMs,
             Consumer<byte[]> onMessage) {
         updatePeerRwnd(frame.rwnd());
 
         if (!frame.isReliable()) {
-            byte[] msg = reassembler.accept(frame, maxMsgSize);
+            byte[] msg = reassembler.accept(frame, profile.maxMsgSize());
             if (msg != null) {
                 onMessage.accept(msg);
             }
@@ -243,7 +315,7 @@ public final class ChannelArqState {
                 return;
             }
             rcvNxt = seq + 1;
-            byte[] msg = reassembler.accept(frame, maxMsgSize);
+            byte[] msg = reassembler.accept(frame, profile.maxMsgSize());
             if (msg != null) {
                 onMessage.accept(msg);
             }
@@ -264,19 +336,34 @@ public final class ChannelArqState {
         }
 
         if (seq == rcvNxt) {
-            deliverFrameAndAdvance(frame, maxMsgSize, onMessage);
+            deliverAndAdvance(
+                    true,
+                    frame.isFragStart(),
+                    frame.isFragEnd(),
+                    frame.unsafePayloadView(),
+                    onMessage);
             while (true) {
-                Frame buffered = reorderBuf.remove(rcvNxt);
-                if (buffered == null) {
+                RecvSlot buffered = recvRing[rcvNxt & RING_MASK];
+                if (!buffered.active || buffered.seq != rcvNxt) {
                     break;
                 }
-                deliverFrameAndAdvance(buffered, maxMsgSize, onMessage);
+                byte[] bufferedPayload = buffered.payload;
+                int bufferedFlags = buffered.flags;
+                buffered.clear();
+                reorderCount--;
+                deliverAndAdvance(
+                        true,
+                        (bufferedFlags & ProtocolConstants.FLAG_FRAG_START) != 0,
+                        (bufferedFlags & ProtocolConstants.FLAG_FRAG_END) != 0,
+                        bufferedPayload,
+                        onMessage);
             }
 
+            int delayedThreshold = (channelId == ProtocolConstants.CH_FILE) ? profile.delayedAckCount() : 1;
             boolean mustImmediate = (channelId == ProtocolConstants.CH_CONTROL)
                     || frame.isAckNow()
-                    || !reorderBuf.isEmpty()
-                    || delayedAckCount <= 1;
+                    || reorderCount > 0
+                    || delayedThreshold <= 1;
             if (mustImmediate) {
                 ackImmediate = true;
                 unackedInOrderCount = 0;
@@ -285,7 +372,7 @@ public final class ChannelArqState {
                     firstUnackedTimeMs = nowMs;
                 }
                 unackedInOrderCount++;
-                if (unackedInOrderCount >= delayedAckCount) {
+                if (unackedInOrderCount >= delayedThreshold) {
                     ackImmediate = true;
                     unackedInOrderCount = 0;
                 }
@@ -293,13 +380,15 @@ public final class ChannelArqState {
             return;
         }
 
-        // 乱序帧：存入乱序缓冲并立即触发携带 SACK 的 ACK
+        // 乱序帧：存入 64 槽位环形缓冲并立即触发携带 SACK 的 ACK
         int diff = ByteCodec.seqDiff(seq, rcvNxt);
-        if (diff > 0 && diff <= localMaxWnd) {
-            if (!reorderBuf.containsKey(seq)) {
-                reorderBuf.put(seq, frame);
-            } else {
+        if (diff > 0 && diff <= localMaxWnd && diff < RING_SIZE) {
+            RecvSlot slot = recvRing[seq & RING_MASK];
+            if (slot.active && slot.seq == seq) {
                 duplicateFramesReceived++;
+            } else {
+                slot.set(seq, frame.flags(), frame.payload());
+                reorderCount++;
             }
             ackImmediate = true;
         } else {
@@ -308,85 +397,73 @@ public final class ChannelArqState {
         }
     }
 
-    private void deliverFrameAndAdvance(Frame frame, int maxMsgSize, Consumer<byte[]> onMessage) {
+    private void deliverAndAdvance(
+            boolean reliable,
+            boolean start,
+            boolean end,
+            byte[] payload,
+            Consumer<byte[]> onMessage) {
         rcvNxt++;
-        byte[] msg = reassembler.accept(frame, maxMsgSize);
+        byte[] msg = reassembler.accept(reliable, start, end, payload, profile.maxMsgSize());
         if (msg != null) {
             onMessage.accept(msg);
         }
     }
 
     /**
-     * 处理收到的 ACK 帧（更新窗口、SACK 快速重传、RTT 采样）。
+     * 处理收到的 ACK 帧（更新窗口、SACK 确认与单趟倒序快速重传、RTT 采样）。
      */
-    public void onAckReceived(
-            int ackSeq,
-            int peerRwnd,
-            AckPayload ackPayload,
-            long nowMs,
-            RttEstimator rttEstimator) {
+    public void onAckReceived(int ackSeq, int peerRwnd, AckPayload ackPayload, long nowMs) {
         updatePeerRwnd(peerRwnd);
 
-        // 1. 累积确认：移除所有 seq < ackSeq 的在途帧
-        Iterator<Map.Entry<Integer, InFlightEntry>> it = inFlight.entrySet().iterator();
-        while (it.hasNext()) {
-            InFlightEntry entry = it.next().getValue();
-            if (ByteCodec.seqLt(entry.seq, ackSeq)) {
+        // 1. 累积确认：推进 sndUna 直到 ackSeq
+        while (ByteCodec.seqLt(sndUna, ackSeq)) {
+            SendSlot slot = sendRing[sndUna & RING_MASK];
+            if (slot.active && slot.seq == sndUna) {
                 // Karn 算法：仅首次发送无重传的样本用于更新 RTT
-                if (entry.retries == 0) {
-                    rttEstimator.update(nowMs - entry.firstSentAtMs);
+                if (slot.retries == 0) {
+                    rttEstimator.update(nowMs - slot.firstSentAtMs);
                 }
-                it.remove();
+                slot.clear();
+                inFlightCount--;
             }
-        }
-        if (ByteCodec.seqGt(ackSeq, sndUna)) {
-            sndUna = ackSeq;
+            sndUna++;
         }
 
         long sackBitmap = ackPayload.sackBitmap();
-        if (sackBitmap == 0L || inFlight.isEmpty()) {
+        if (sackBitmap == 0L || inFlightCount == 0) {
             return;
         }
 
-        // 2. 选择性确认：收集并移除 SACK 位图中已确认的帧
-        List<Integer> sackedSeqs = new ArrayList<>();
+        // 2. 选择性确认：直接清除 SACK 位图中已到达的槽位
         for (int bit = 0; bit < 64; bit++) {
             if ((sackBitmap & (1L << bit)) != 0L) {
                 int sackedSeq = ackSeq + 1 + bit;
-                sackedSeqs.add(sackedSeq);
-                inFlight.remove(sackedSeq);
+                SendSlot slot = sendRing[sackedSeq & RING_MASK];
+                if (slot.active && slot.seq == sackedSeq) {
+                    slot.clear();
+                    inFlightCount--;
+                }
             }
         }
-        if (sackedSeqs.isEmpty() || inFlight.isEmpty()) {
+        if (inFlightCount == 0) {
             return;
         }
 
-        // 清理重传队列中已经被 SACK 确认的帧
-        if (!retransmitQueue.isEmpty()) {
-            retransmitQueue.removeIf(f -> !inFlight.containsKey(f.seq()));
-        }
-
-        // 3. 快速重传：若某个在途帧之后已有 >= 2 个更高序号的帧被 SACK，则立即精准补发
-        for (InFlightEntry entry : inFlight.values()) {
-            if (entry.fastRetransmitted) {
-                continue;
-            }
-            int higherSacked = 0;
-            for (int sackedSeq : sackedSeqs) {
-                if (ByteCodec.seqGt(sackedSeq, entry.seq)) {
-                    higherSacked++;
-                    if (higherSacked >= 2) {
-                        break;
-                    }
-                }
-            }
-            if (higherSacked >= 2) {
-                entry.fastRetransmitted = true;
-                entry.retries++;
-                entry.lastSentAtMs = nowMs;
-                entry.rtoAtMs = nowMs + rttEstimator.rtoMs();
+        // 3. 单趟倒序扫描：统计在途空洞后方已被 SACK 的数量，>= 2 立即标记原地重传
+        int span = ByteCodec.seqDiff(nextSeq, sndUna);
+        int sackedAbove = 0;
+        for (int offset = span - 1; offset >= 0; offset--) {
+            int seq = sndUna + offset;
+            SendSlot slot = sendRing[seq & RING_MASK];
+            if (!slot.active || slot.seq != seq) {
+                sackedAbove++;
+            } else if (sackedAbove >= 2 && !slot.fastRetransmitted) {
+                slot.fastRetransmitted = true;
+                slot.retxPending = true;
+                slot.retries++;
+                slot.rtoAtMs = nowMs + rttEstimator.rtoMs();
                 fastRetransmits++;
-                retransmitQueue.addLast(withAckNow(entry.frame));
             }
         }
     }
@@ -394,7 +471,7 @@ public final class ChannelArqState {
     /**
      * 检查重传超时；返回 null 表示正常，返回错误描述表示超出最大重传次数。
      */
-    public String checkTimeouts(long nowMs, RttEstimator rttEstimator, LinkProfile profile) {
+    public String checkTimeouts(long nowMs) {
         if (profile.transportMode() == TransportMode.TCP_LIGHT) {
             return null;
         }
@@ -403,63 +480,81 @@ public final class ChannelArqState {
             unackedInOrderCount = 0;
         }
 
-        if (inFlight.isEmpty()) {
+        if (inFlightCount == 0) {
             return null;
         }
-        // 当 peerRwnd == 0 时仍需对队首最早未确认帧进行 RTO 探测重传，打破因乱序空洞占满缓冲造成的死锁
+
+        int span = ByteCodec.seqDiff(nextSeq, sndUna);
+        // 当 peerRwnd == 0 时仅对队首最早未确认帧进行 RTO 探测重传，打破空洞占满缓冲死锁
         if (peerRwnd == 0) {
-            InFlightEntry oldest = inFlight.values().iterator().next();
-            if (nowMs >= oldest.rtoAtMs) {
-                long backoff = Math.max(profile.zeroWindowProbeMs(),
-                        Math.min(profile.maxRtoMs(), rttEstimator.rtoMs() << Math.min(oldest.retries, 4)));
-                oldest.lastSentAtMs = nowMs;
-                oldest.rtoAtMs = nowMs + backoff;
-                retransmitQueue.addLast(withAckNow(oldest.frame));
+            for (int offset = 0; offset < span; offset++) {
+                int seq = sndUna + offset;
+                SendSlot oldest = sendRing[seq & RING_MASK];
+                if (oldest.active && oldest.seq == seq) {
+                    if (nowMs >= oldest.rtoAtMs) {
+                        long backoff = Math.max(profile.zeroWindowProbeMs(),
+                                Math.min(profile.maxRtoMs(), rttEstimator.rtoMs() << Math.min(oldest.retries, 4)));
+                        oldest.rtoAtMs = nowMs + backoff;
+                        oldest.retxPending = true;
+                    }
+                    break;
+                }
             }
             return null;
         }
-        for (InFlightEntry entry : inFlight.values()) {
-            if (nowMs >= entry.rtoAtMs) {
-                entry.retries++;
-                if (entry.retries > profile.maxRetries()) {
-                    return "通道 " + channelId + " 帧 seq=" + entry.seq + " 重传超限(" + profile.maxRetries() + "次)";
+
+        for (int offset = 0; offset < span; offset++) {
+            int seq = sndUna + offset;
+            SendSlot slot = sendRing[seq & RING_MASK];
+            if (slot.active && slot.seq == seq && nowMs >= slot.rtoAtMs) {
+                slot.retries++;
+                if (slot.retries > profile.maxRetries()) {
+                    return "通道 " + channelId + " 帧 seq=" + slot.seq + " 重传超限(" + profile.maxRetries() + "次)";
                 }
-                long backoff = Math.min(profile.maxRtoMs(), rttEstimator.rtoMs() << Math.min(entry.retries - 1, 5));
-                entry.lastSentAtMs = nowMs;
-                entry.rtoAtMs = nowMs + backoff;
-                retransmitQueue.addLast(withAckNow(entry.frame));
+                long backoff = Math.min(profile.maxRtoMs(), rttEstimator.rtoMs() << Math.min(slot.retries - 1, 5));
+                slot.rtoAtMs = nowMs + backoff;
+                slot.retxPending = true;
             }
         }
         return null;
     }
 
-    public boolean shouldEmitAck(long nowMs, long delayedAckMs) {
+    public boolean shouldEmitAck(long nowMs) {
         if (ackImmediate) {
             return true;
         }
-        return unackedInOrderCount > 0 && (nowMs - firstUnackedTimeMs) >= delayedAckMs;
+        return unackedInOrderCount > 0 && (nowMs - firstUnackedTimeMs) >= profile.delayedAckMs();
     }
 
-    public Frame buildAckFrame(int sessionId, int localMaxWnd) {
+    public int buildAckFrameInto(int sessionId, int localMaxWnd, byte[] outBuf) {
         ackImmediate = false;
         unackedInOrderCount = 0;
         long sackBitmap = buildSackBitmap();
-        byte[] payload = new AckPayload(sackBitmap, null).encode();
-        return Frame.of(
+        int payloadLen = 0;
+        if (sackBitmap != 0L) {
+            ByteCodec.writeU64Le(ackScratch, 0, sackBitmap);
+            payloadLen = 8;
+        }
+        return FrameCodec.encodeInto(
+                ProtocolConstants.PROTOCOL_VERSION,
                 FrameType.ACK,
                 0,
                 sessionId,
                 channelId,
                 availableLocalRwnd(localMaxWnd),
                 rcvNxt,
-                payload);
+                ackScratch,
+                0,
+                payloadLen,
+                outBuf,
+                0);
     }
 
-    public boolean shouldSendZeroWindowProbe(long nowMs, long probeIntervalMs, TransportMode mode) {
+    public boolean shouldSendZeroWindowProbe(long nowMs, TransportMode mode) {
         if (!isBlockedByZeroWindow(mode)) {
             return false;
         }
-        if (nowMs - lastZeroWindowProbeMs >= probeIntervalMs) {
+        if (nowMs - lastZeroWindowProbeMs >= profile.zeroWindowProbeMs()) {
             lastZeroWindowProbeMs = nowMs;
             return true;
         }
@@ -467,27 +562,18 @@ public final class ChannelArqState {
     }
 
     private long buildSackBitmap() {
-        if (reorderBuf.isEmpty()) {
+        if (reorderCount == 0) {
             return 0L;
         }
         long bitmap = 0L;
-        for (int bit = 0; bit < 64; bit++) {
-            if (reorderBuf.containsKey(rcvNxt + 1 + bit)) {
+        for (int bit = 0; bit < 63; bit++) {
+            int seq = rcvNxt + 1 + bit;
+            RecvSlot slot = recvRing[seq & RING_MASK];
+            if (slot.active && slot.seq == seq) {
                 bitmap |= (1L << bit);
             }
         }
         return bitmap;
-    }
-
-    private static Frame withAckNow(Frame frame) {
-        return Frame.of(
-                frame.type(),
-                frame.flags() | ProtocolConstants.FLAG_ACK_NOW,
-                frame.sessionId(),
-                frame.channelId(),
-                frame.rwnd(),
-                frame.seq(),
-                frame.unsafePayloadView());
     }
 
     public int channelId() {
@@ -495,11 +581,11 @@ public final class ChannelArqState {
     }
 
     public int inFlightCount() {
-        return inFlight.size();
+        return inFlightCount;
     }
 
     public int queuedCount() {
-        return sendQueue.size() + unreliableQueue.size() + retransmitQueue.size();
+        return sendQueue.size() + unreliableQueue.size();
     }
 
     public long framesSent() {

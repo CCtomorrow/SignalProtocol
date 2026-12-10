@@ -38,17 +38,25 @@ public final class MessageReassembler {
      * 处理按序到达的一帧 {@code DATA}，若已拼成完整逻辑消息则返回字节数组，否则返回 {@code null}。
      */
     public byte[] accept(Frame frame, int maxMsgSize) {
-        byte[] payload = frame.unsafePayloadView();
-        boolean start = frame.isFragStart();
-        boolean end = frame.isFragEnd();
+        return accept(
+                frame.isReliable(),
+                frame.isFragStart(),
+                frame.isFragEnd(),
+                frame.unsafePayloadView(),
+                maxMsgSize);
+    }
 
+    /**
+     * 无 {@link Frame} 包装的底层重组入口，供环形接收槽位直接投递。
+     */
+    public byte[] accept(boolean reliable, boolean start, boolean end, byte[] payload, int maxMsgSize) {
         // QoS 0 不可靠帧独立交付，不干扰本通道正在进行的可靠分片重组
-        if (!frame.isReliable()) {
+        if (!reliable) {
             if (!start || !end) {
                 logger.warn("L3", "通道 " + channelId + " 收到非法的不可靠分片帧，已丢弃");
                 return null;
             }
-            return frame.payload();
+            return java.util.Arrays.copyOf(payload, payload.length);
         }
 
         if (start && end) {
@@ -56,7 +64,7 @@ public final class MessageReassembler {
                 logger.warn("L3", "通道 " + channelId + " 尚未收到前一条长消息尾帧即出现单帧消息，重置旧缓冲");
                 reset();
             }
-            return frame.payload();
+            return java.util.Arrays.copyOf(payload, payload.length);
         }
 
         if (start) {

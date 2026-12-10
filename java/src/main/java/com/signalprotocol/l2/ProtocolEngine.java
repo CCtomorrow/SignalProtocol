@@ -13,21 +13,30 @@ import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Objects;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 /**
- * Sans-I/O 协议核心引擎。
+ * Sans-I/O 协议核心引擎（拉式发送架构）。
  * <p>
- * 只依赖内存字节缓冲与单调时间戳，严禁在核心层执行任何阻塞 Socket/串口/蓝牙/文件 I/O。
+ * 只依赖内存字节缓冲与单调时间戳；{@code feedBytes()}、{@code sendMessage()}、{@code tick()}
+ * 仅推进状态机并排队，调用方通过循环拉取 {@link #pollTransmit(byte[], long)} 写出物理帧，
+ * 彻底消除重入回调与多层拷贝。
  */
 public final class ProtocolEngine {
 
-    private static final SecureRandom RANDOM = new SecureRandom();
+    /**
+     * L3 完整逻辑消息交付回调，显式携带当前单调时钟 {@code nowMs}。
+     */
+    @FunctionalInterface
+    public interface MessageCallback {
+        void onMessage(int channelId, byte[] message, long nowMs);
+    }
 
     private record PendingMessage(int channelId, byte[] payload, boolean reliable, boolean ackNow) {
     }
+
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     private final LinkProfile localProfile;
     private final ProtocolLogger logger;
@@ -37,9 +46,7 @@ public final class ProtocolEngine {
     private final Deque<Frame> controlOutbound = new ArrayDeque<>();
     private final Deque<PendingMessage> preConnectQueue = new ArrayDeque<>();
 
-    private Consumer<byte[]> onEmitBytes = bytes -> {
-    };
-    private BiConsumer<Integer, byte[]> onMessage = (ch, msg) -> {
+    private MessageCallback onMessage = (ch, msg, nowMs) -> {
     };
     private IntConsumer onConnected = sid -> {
     };
@@ -69,18 +76,14 @@ public final class ProtocolEngine {
                 localProfile.maxRtoMs());
         this.negotiatedMaxPayload = localProfile.maxPayload();
         this.negotiatedMode = localProfile.transportMode();
-        this.negotiatedMaxWnd = localProfile.maxWindow();
+        this.negotiatedMaxWnd = capWindow(localProfile.maxWindow(), this.negotiatedMode);
         this.channels = new ChannelArqState[ProtocolConstants.CHANNEL_COUNT];
         for (int ch = 0; ch < channels.length; ch++) {
-            this.channels[ch] = new ChannelArqState(ch, logger, localProfile.maxWindow());
+            this.channels[ch] = new ChannelArqState(ch, localProfile, rttEstimator, logger, this.negotiatedMaxWnd);
         }
     }
 
-    public void setOnEmitBytes(Consumer<byte[]> onEmitBytes) {
-        this.onEmitBytes = Objects.requireNonNull(onEmitBytes, "onEmitBytes");
-    }
-
-    public void setOnMessage(BiConsumer<Integer, byte[]> onMessage) {
+    public void setOnMessage(MessageCallback onMessage) {
         this.onMessage = Objects.requireNonNull(onMessage, "onMessage");
     }
 
@@ -93,7 +96,7 @@ public final class ProtocolEngine {
     }
 
     /**
-     * 发起连接握手（生成新的非零 16-bit Session ID 并发送 SYN）。
+     * 发起连接握手（生成新的非零 16-bit Session ID 并排队 SYN）。
      */
     public void connect(long nowMs) {
         int newSessionId = 1 + RANDOM.nextInt(0xFFFF);
@@ -115,7 +118,6 @@ public final class ProtocolEngine {
         this.lastRxTimeMs = nowMs;
         this.lastPeerActivityMs = nowMs;
         enqueueSyn(nowMs);
-        drainOutbound(nowMs);
     }
 
     public void sendMessage(int channelId, byte[] message, boolean reliable, long nowMs) {
@@ -136,7 +138,6 @@ public final class ProtocolEngine {
             return;
         }
         enqueueFragmented(channelId, message, reliable, ackNow);
-        drainOutbound(nowMs);
     }
 
     public void feedBytes(byte[] bytes, long nowMs) {
@@ -146,7 +147,6 @@ public final class ProtocolEngine {
 
     public void feedBytes(byte[] bytes, int off, int len, long nowMs) {
         parser.feed(bytes, off, len, frame -> handleFrame(frame, nowMs));
-        drainOutbound(nowMs);
     }
 
     public void tick(long nowMs) {
@@ -159,7 +159,6 @@ public final class ProtocolEngine {
                 lastSynSentMs = nowMs;
                 enqueueSyn(nowMs);
             }
-            drainOutbound(nowMs);
             return;
         }
 
@@ -167,18 +166,14 @@ public final class ProtocolEngine {
             return;
         }
 
-        // 1. 各通道超时重传与延迟 ACK 检查
+        // 1. 各通道超时重传与零窗口探测检查
         for (ChannelArqState ch : channels) {
-            String err = ch.checkTimeouts(nowMs, rttEstimator, localProfile);
+            String err = ch.checkTimeouts(nowMs);
             if (err != null) {
                 failSession(err);
                 return;
             }
-            if (negotiatedMode == TransportMode.FULL_ARQ
-                    && ch.shouldEmitAck(nowMs, localProfile.delayedAckMs())) {
-                controlOutbound.addLast(ch.buildAckFrame(sessionId, negotiatedMaxWnd));
-            }
-            if (ch.shouldSendZeroWindowProbe(nowMs, localProfile.zeroWindowProbeMs(), negotiatedMode)) {
+            if (ch.shouldSendZeroWindowProbe(nowMs, negotiatedMode)) {
                 controlOutbound.addLast(buildProbePing(ch.channelId(), nowMs));
             }
         }
@@ -193,10 +188,7 @@ public final class ProtocolEngine {
         if (localProfile.heartbeatTimeoutMs() > 0
                 && nowMs - lastRxTimeMs >= localProfile.heartbeatTimeoutMs()) {
             failSession("心跳超时未收到对端响应");
-            return;
         }
-
-        drainOutbound(nowMs);
     }
 
     public void close(long nowMs) {
@@ -209,10 +201,64 @@ public final class ProtocolEngine {
                     channels[0].availableLocalRwnd(negotiatedMaxWnd),
                     0,
                     Frame.EMPTY_PAYLOAD));
-            drainOutbound(nowMs);
             state = SessionState.CLOSED;
             onClosed.accept("本地主动关闭会话");
         }
+    }
+
+    /**
+     * 拉式发送出口：按严格优先级（控制帧 &gt; ACK &gt; Ch0 &gt; Ch1 &gt; Ch2）将下一帧直接编码写入 {@code outBuf}。
+     *
+     * @return 写入字节数；若当前无可发帧返回 0
+     */
+    public int pollTransmit(byte[] outBuf, long nowMs) {
+        Objects.requireNonNull(outBuf, "outBuf");
+
+        Frame ctrl = controlOutbound.pollFirst();
+        if (ctrl != null) {
+            byte[] p = ctrl.unsafePayloadView();
+            return FrameCodec.encodeInto(
+                    ctrl.version(),
+                    ctrl.type(),
+                    ctrl.flags(),
+                    ctrl.sessionId(),
+                    ctrl.channelId(),
+                    ctrl.rwnd(),
+                    ctrl.seq(),
+                    p,
+                    0,
+                    p.length,
+                    outBuf,
+                    0);
+        }
+
+        if (state != SessionState.ESTABLISHED) {
+            return 0;
+        }
+
+        // 检查待发 ACK（延迟 ACK 到期或立即 ACK）
+        if (negotiatedMode == TransportMode.FULL_ARQ) {
+            for (ChannelArqState ch : channels) {
+                if (ch.shouldEmitAck(nowMs)) {
+                    return ch.buildAckFrameInto(sessionId, negotiatedMaxWnd, outBuf);
+                }
+            }
+        }
+
+        // 按严格通道优先级 Ch0 > Ch1 > Ch2 拉取数据帧（含重传与新发）
+        for (ChannelArqState ch : channels) {
+            int n = ch.pollNextOutboundInto(
+                    sessionId,
+                    negotiatedMaxWnd,
+                    negotiatedMaxWnd,
+                    negotiatedMode,
+                    nowMs,
+                    outBuf);
+            if (n > 0) {
+                return n;
+            }
+        }
+        return 0;
     }
 
     private void handleFrame(Frame frame, long nowMs) {
@@ -258,24 +304,15 @@ public final class ProtocolEngine {
         }
 
         switch (frame.type()) {
-            case DATA -> {
-                ChannelArqState ch = channels[chId];
-                ch.onDataReceived(
-                        frame,
-                        negotiatedMode,
-                        negotiatedMaxWnd,
-                        localProfile.maxMsgSize(),
-                        chId == ProtocolConstants.CH_FILE ? localProfile.delayedAckCount() : 1,
-                        nowMs,
-                        msg -> onMessage.accept(chId, msg));
-                if (negotiatedMode == TransportMode.FULL_ARQ
-                        && ch.shouldEmitAck(nowMs, localProfile.delayedAckMs())) {
-                    controlOutbound.addLast(ch.buildAckFrame(sessionId, negotiatedMaxWnd));
-                }
-            }
+            case DATA -> channels[chId].onDataReceived(
+                    frame,
+                    negotiatedMode,
+                    negotiatedMaxWnd,
+                    nowMs,
+                    msg -> onMessage.onMessage(chId, msg, nowMs));
             case ACK -> {
                 AckPayload ackPayload = AckPayload.decode(frame.unsafePayloadView());
-                channels[chId].onAckReceived(frame.seq(), frame.rwnd(), ackPayload, nowMs, rttEstimator);
+                channels[chId].onAckReceived(frame.seq(), frame.rwnd(), ackPayload, nowMs);
             }
             case PING -> {
                 channels[chId].updatePeerRwnd(frame.rwnd());
@@ -307,13 +344,10 @@ public final class ProtocolEngine {
                         0,
                         0,
                         Frame.EMPTY_PAYLOAD));
-                drainOutbound(nowMs);
                 state = SessionState.CLOSED;
                 onClosed.accept("对端请求断开会话");
             }
-            case FIN_ACK -> {
-                state = SessionState.CLOSED;
-            }
+            case FIN_ACK -> state = SessionState.CLOSED;
             default -> logger.warn("L2", "当前状态未处理的帧类型: " + frame.type());
         }
     }
@@ -392,7 +426,13 @@ public final class ProtocolEngine {
                 || remote.transportMode() == TransportMode.FULL_ARQ)
                 ? TransportMode.FULL_ARQ
                 : TransportMode.TCP_LIGHT;
-        this.negotiatedMaxWnd = Math.max(1, Math.min(localProfile.maxWindow(), remote.maxWnd()));
+        int rawMin = Math.min(localProfile.maxWindow(), remote.maxWnd());
+        this.negotiatedMaxWnd = capWindow(rawMin, this.negotiatedMode);
+    }
+
+    private static int capWindow(int wnd, TransportMode mode) {
+        int cap = (mode == TransportMode.FULL_ARQ) ? ChannelArqState.RING_SIZE : 255;
+        return Math.max(1, Math.min(cap, wnd));
     }
 
     private void enqueueSyn(long nowMs) {
@@ -427,46 +467,7 @@ public final class ProtocolEngine {
 
     private void enqueueFragmented(int channelId, byte[] message, boolean reliable, boolean ackNow) {
         var slices = MessageFragmenter.fragment(message, reliable, negotiatedMaxPayload, ackNow);
-        channels[channelId].enqueueSlices(
-                slices,
-                reliable,
-                sessionId,
-                channels[channelId].availableLocalRwnd(negotiatedMaxWnd));
-    }
-
-    /**
-     * 按严格优先级输出待发送帧：控制帧 > Ch0 > Ch1 > Ch2。
-     */
-    private void drainOutbound(long nowMs) {
-        while (true) {
-            Frame next = controlOutbound.pollFirst();
-            if (next != null) {
-                onEmitBytes.accept(FrameCodec.encode(next));
-                continue;
-            }
-            if (state != SessionState.ESTABLISHED) {
-                break;
-            }
-            Frame dataFrame = null;
-            for (ChannelArqState ch : channels) {
-                if (ch.hasPendingOutbound(negotiatedMaxWnd, negotiatedMode)) {
-                    dataFrame = ch.pollNextOutbound(
-                            sessionId,
-                            negotiatedMaxWnd,
-                            negotiatedMaxWnd,
-                            negotiatedMode,
-                            nowMs,
-                            rttEstimator.rtoMs());
-                    if (dataFrame != null) {
-                        break;
-                    }
-                }
-            }
-            if (dataFrame == null) {
-                break;
-            }
-            onEmitBytes.accept(FrameCodec.encode(dataFrame));
-        }
+        channels[channelId].enqueueSlices(slices, reliable);
     }
 
     private void failSession(String reason) {

@@ -15,6 +15,7 @@ import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
@@ -22,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 
 /**
- * L2/L3 可靠传输、SACK 补包、流控、通道优先级与会话隔离单元测试。
+ * L2/L3 可靠传输、SACK 补包、流控、通道优先级与会话隔离单元测试（拉式 pollTransmit 驱动）。
  */
 public class ArqAndChannelTest {
 
@@ -33,6 +34,9 @@ public class ArqAndChannelTest {
         private final ProtocolEngine a;
         private final ProtocolEngine b;
         private final Random random;
+        private final byte[] txBuf = new byte[ProtocolConstants.HEADER_SIZE
+                + ProtocolConstants.ABSOLUTE_MAX_PAYLOAD
+                + ProtocolConstants.TRAILER_CRC32_SIZE];
         private final List<byte[]> aToBQueue = new ArrayList<>();
         private final List<byte[]> bToAQueue = new ArrayList<>();
         private final List<Frame> observedAtoB = new ArrayList<>();
@@ -51,25 +55,31 @@ public class ArqAndChannelTest {
             this.a = a;
             this.b = b;
             this.random = new Random(seed);
-            a.setOnEmitBytes(bytes -> {
-                obsParserA.feed(bytes, observedAtoB::add);
-                Frame decoded = FrameCodec.decodeSingle(bytes, 0, bytes.length, ProtocolConstants.ABSOLUTE_MAX_PAYLOAD);
-                if (dropFilterAtoB.test(decoded) || random.nextDouble() < dropRateAtoB) {
-                    return;
+        }
+
+        void drainOutgoing(long nowMs) {
+            int n;
+            while ((n = a.pollTransmit(txBuf, nowMs)) > 0) {
+                byte[] pkt = Arrays.copyOf(txBuf, n);
+                obsParserA.feed(pkt, observedAtoB::add);
+                Frame decoded = FrameCodec.decodeSingle(pkt, 0, pkt.length, ProtocolConstants.ABSOLUTE_MAX_PAYLOAD);
+                if (!dropFilterAtoB.test(decoded) && random.nextDouble() >= dropRateAtoB) {
+                    aToBQueue.add(pkt);
                 }
-                aToBQueue.add(bytes);
-            });
-            b.setOnEmitBytes(bytes -> {
-                obsParserB.feed(bytes, observedBtoA::add);
-                Frame decoded = FrameCodec.decodeSingle(bytes, 0, bytes.length, ProtocolConstants.ABSOLUTE_MAX_PAYLOAD);
-                if (dropFilterBtoA.test(decoded) || random.nextDouble() < dropRateBtoA) {
-                    return;
+            }
+            while ((n = b.pollTransmit(txBuf, nowMs)) > 0) {
+                byte[] pkt = Arrays.copyOf(txBuf, n);
+                obsParserB.feed(pkt, observedBtoA::add);
+                Frame decoded = FrameCodec.decodeSingle(pkt, 0, pkt.length, ProtocolConstants.ABSOLUTE_MAX_PAYLOAD);
+                if (!dropFilterBtoA.test(decoded) && random.nextDouble() >= dropRateBtoA) {
+                    bToAQueue.add(pkt);
                 }
-                bToAQueue.add(bytes);
-            });
+            }
         }
 
         void step(long nowMs) {
+            drainOutgoing(nowMs);
+
             if (reorderAtoB && aToBQueue.size() > 2) {
                 Collections.shuffle(aToBQueue, random);
             }
@@ -87,6 +97,7 @@ public class ArqAndChannelTest {
 
             a.tick(nowMs);
             b.tick(nowMs);
+            drainOutgoing(nowMs);
         }
 
         private void feedChunked(ProtocolEngine target, byte[] pkt, long nowMs) {
@@ -129,7 +140,7 @@ public class ArqAndChannelTest {
         ProtocolEngine server = new ProtocolEngine(profile, ProtocolLogger.NOOP);
 
         List<byte[]> serverReceived = new ArrayList<>();
-        server.setOnMessage((ch, msg) -> {
+        server.setOnMessage((ch, msg, now) -> {
             if (ch == ProtocolConstants.CH_MESSAGE) {
                 serverReceived.add(msg);
             }
@@ -175,7 +186,7 @@ public class ArqAndChannelTest {
 
         AtomicInteger deliveredCount = new AtomicInteger();
         List<byte[]> delivered = new ArrayList<>();
-        server.setOnMessage((ch, msg) -> {
+        server.setOnMessage((ch, msg, now) -> {
             deliveredCount.incrementAndGet();
             delivered.add(msg);
         });
@@ -205,7 +216,7 @@ public class ArqAndChannelTest {
         ProtocolEngine server = new ProtocolEngine(profile, ProtocolLogger.NOOP);
 
         List<byte[]> received = new ArrayList<>();
-        server.setOnMessage((ch, msg) -> received.add(msg));
+        server.setOnMessage((ch, msg, now) -> received.add(msg));
 
         FaultLink link = new FaultLink(client, server, 13);
         client.connectWithSessionId(3003, 0);
@@ -247,20 +258,17 @@ public class ArqAndChannelTest {
         link.runTicks(5, 10, 10);
         link.observedAtoB.clear();
 
-        // 先往 Ch2 灌入 6000 字节（~30 帧）大文件流，同时再发一条 Ch0 紧急控制帧
-        // 注意先通过 sendMessage 时 Ch2 先排入再立即发 Ch0? 由于单次 sendMessage 会立刻 drainOutbound，
-        // 这里用 preConnectQueue 或先让 peerRwnd 暂为 0 积压后再恢复来观察真实队列抢占顺序
         server.channelState(ProtocolConstants.CH_FILE).setReceivePaused(true);
         client.channelState(ProtocolConstants.CH_FILE).updatePeerRwnd(0);
         client.sendMessage(ProtocolConstants.CH_FILE, new byte[2000], true, 100);
         Assert.assertTrue(client.channelState(ProtocolConstants.CH_FILE).queuedCount() > 5);
 
-        // 恢复 Ch2 窗口之前，同时放行并立刻投递 Ch0 控制消息
+        // 恢复 Ch2 窗口之前，同时放行并投递 Ch0 控制消息，拉取时 Ch0 必须抢占 Ch2
         server.channelState(ProtocolConstants.CH_FILE).setReceivePaused(false);
         client.channelState(ProtocolConstants.CH_FILE).updatePeerRwnd(32);
         client.sendMessage(ProtocolConstants.CH_CONTROL, "E-STOP".getBytes(StandardCharsets.UTF_8), true, 105);
+        link.drainOutgoing(105);
 
-        // 找到第一个发出的 DATA 帧，应当是 Ch0 控制帧抢占了 Ch2
         Frame firstData = link.observedAtoB.stream()
                 .filter(f -> f.type() == FrameType.DATA)
                 .findFirst()
@@ -278,10 +286,10 @@ public class ArqAndChannelTest {
         client.connectWithSessionId(5001, 0);
         link.runTicks(5, 10, 10);
 
-        // 模拟向服务端注入旧 Session ID 的数据帧 -> 应立即收到 RST
         Frame stale = Frame.of(FrameType.DATA, ProtocolConstants.FLAG_RELIABLE, 9999, 1, 16, 0, new byte[]{1, 2});
         link.observedBtoA.clear();
         server.feedBytes(FrameCodec.encode(stale), 100);
+        link.drainOutgoing(100);
         Assert.assertTrue(link.observedBtoA.stream().anyMatch(f -> f.type() == FrameType.RST));
 
         // 2. TCP_LIGHT 模式测试：无 L2 ACK、无重传
@@ -289,7 +297,7 @@ public class ArqAndChannelTest {
         ProtocolEngine tcpClient = new ProtocolEngine(tcpProfile, ProtocolLogger.NOOP);
         ProtocolEngine tcpServer = new ProtocolEngine(tcpProfile, ProtocolLogger.NOOP);
         List<byte[]> tcpReceived = new ArrayList<>();
-        tcpServer.setOnMessage((ch, msg) -> tcpReceived.add(msg));
+        tcpServer.setOnMessage((ch, msg, now) -> tcpReceived.add(msg));
 
         FaultLink tcpLink = new FaultLink(tcpClient, tcpServer, 88);
         tcpClient.connectWithSessionId(6001, 0);
