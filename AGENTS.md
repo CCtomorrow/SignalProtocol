@@ -100,7 +100,7 @@
 
 - **项目名称：** IOT
 - **一句话定位：** 面向串口（UART/RS485）、USB HID、经典蓝牙（RFCOMM/SPP）、TCP、UDP 五种传输介质的通用跨介质点对点通讯协议与跨端实现。
-- **技术栈：** Phase 1 为 Java（OpenJDK 21，零外部运行时依赖，优先打通 UDP `FULL_ARQ` 与 TCP `TCP_LIGHT` 作为黄金参考实现）；Phase 2 为 C/C++ 跨端移植对测，后续扩展串口 / USB HID / 经典蓝牙 Adapter。
+- **技术栈：** Phase 1 为 Java（OpenJDK 21，零外部运行时依赖，优先打通 UDP `FULL_ARQ` 与 TCP `TCP_LIGHT` 作为黄金参考实现）；Phase 2 为**纯 C99 核心（外层按需套薄 C++ 封装）**，先打通 Windows 与 Linux（WSL `Ubuntu-24.04`）版本并与 Java 跨端对测，Android 版本待 Windows/Linux 调通后再推进，后续扩展串口 / USB HID / 经典蓝牙 Adapter。
 - **功能边界 / MVP 范围：**
   - 四层解耦协议：L1 帧同步适配层、L2 可靠传输层、L3 消息与通道层、L4 应用业务层（内置 8 B RPC/Push 消息头 + 单向单文件串行 Macro-Chunk 大文件断点续传）。
   - 纯点对点（1 对 1）、大 MTU 场景，当前阶段聚焦端到端防传输误码（CRC16/CRC32/SHA-256），帧头预留扩展位，暂不内置加密/认证。
@@ -112,7 +112,14 @@
   - `docs/`：协议设计规范（`docs/protocol-design.md`）
   - `vectors/`：跨端二进制测试向量（`vectors/protocol-vectors.json`）
   - `java/`：Java 21 Gradle Wrapper 黄金参考实现（`com.signalprotocol.log / l1 / l2 / l3 / l4 / transport`）
-- **语言与工具链基线：** Phase 1：OpenJDK 21 + Gradle Wrapper 9.8.2（`java/gradlew.bat`，运行时零外部依赖，测试仅用 `junit:4.13.2`）；Phase 2：C/C++ 工具链待补充。
+- **语言与工具链基线：**
+  - **Phase 1（Java）：** OpenJDK 21 + Gradle Wrapper 9.8.2（`java/gradlew.bat`，运行时零外部依赖，测试仅用 `junit:4.13.2`）。
+  - **Phase 2（Windows C99/C++）：** 统一使用 CLion 内置工具链（`E:\Program Files\Jetbrains\CLion`）：
+    - GCC / MinGW：`E:\Program Files\Jetbrains\CLion\bin\mingw\bin\gcc.exe`（GCC 15.2.0）
+    - CMake：`E:\Program Files\Jetbrains\CLion\bin\cmake\win\x64\bin\cmake.exe`（CMake 4.4.2）
+    - Ninja：`E:\Program Files\Jetbrains\CLion\bin\ninja\win\x64\ninja.exe`（Ninja 1.13.2）
+  - **Phase 2（Linux C99）：** 固定使用 WSL 2 **`Ubuntu-24.04`**（非默认发行版，命令必须显式指定 `wsl -d Ubuntu-24.04`）：`gcc` 13.3.0、`cmake` 3.28.3、`ninja` 1.11.1、`make` 4.3（注：当前 `Ubuntu-24.04` 未安装 `g++`，纯 C99 核心不受影响；若后续需在 Linux 编译可选 C++ 外层封装再安装 `g++`）。
+  - **Phase 2（Android）：** 暂缓，待 Windows 与 Linux 版本调通后再接入。
 - **版本控制：** 使用 `git`，默认远端分支 `origin main`（`https://github.com/CCtomorrow/SignalProtocol.git`）
 
 | 操作 | 命令 |
