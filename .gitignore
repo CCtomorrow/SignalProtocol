@@ -1,6 +1,8 @@
 .gradle/
 build/
 */build/
+*/build-*/
+cmake-build-*/
 */.gradle/
 .idea/
 *.iml

@@ -112,6 +112,7 @@
   - `docs/`：协议设计规范（`docs/protocol-design.md`）
   - `vectors/`：跨端二进制测试向量（`vectors/protocol-vectors.json`）
   - `java/`：Java 21 Gradle Wrapper 黄金参考实现（`com.signalprotocol.log / l1 / l2 / l3 / l4 / transport`）
+  - `cpp/`：纯 C99 Sans-I/O 核心（`sp_frame.c` / `sp_engine.c` / `sp_endpoint.c`）、可选 C++17 RAII 封装（`sp_cpp.hpp`）及本地存储与 Socket 适配层（`sp_file_local.c` / `sp_net_socket.c`）
 - **语言与工具链基线：**
   - **Phase 1（Java）：** OpenJDK 21 + Gradle Wrapper 9.8.2（`java/gradlew.bat`，运行时零外部依赖，测试仅用 `junit:4.13.2`）。
   - **Phase 2（Windows C99/C++）：** 统一使用 CLion 内置工具链（`E:\Program Files\Jetbrains\CLion`）：
@@ -138,7 +139,9 @@
 | 构建 | `cd java && .\gradlew.bat build` |
 | 单元测试与向量生成 | `cd java && .\gradlew.bat test` |
 | 离线全量重跑测试 | `cd java && .\gradlew.bat test --rerun-tasks --offline` |
-| 清理 | `cd java && .\gradlew.bat clean` |
+| Java 清理 | `cd java && .\gradlew.bat clean` |
+| C99 Windows 构建与测试 | `cd cpp && & "E:\Program Files\Jetbrains\CLion\bin\cmake\win\x64\bin\cmake.exe" -S . -B build-win -G Ninja -DCMAKE_MAKE_PROGRAM="E:\Program Files\Jetbrains\CLion\bin\ninja\win\x64\ninja.exe" -DCMAKE_C_COMPILER="E:\Program Files\Jetbrains\CLion\bin\mingw\bin\gcc.exe" -DCMAKE_CXX_COMPILER="E:\Program Files\Jetbrains\CLion\bin\mingw\bin\g++.exe" && & "E:\Program Files\Jetbrains\CLion\bin\cmake\win\x64\bin\cmake.exe" --build build-win && ctest --test-dir build-win --output-on-failure` |
+| C99 Linux (WSL 24.04) 构建与测试 | `wsl -d Ubuntu-24.04 -- bash -c "cd /mnt/e/PragProjects/web/IOT/cpp && cmake -S . -B build-linux -G Ninja && cmake --build build-linux && ctest --test-dir build-linux --output-on-failure"` |
 
 ### 架构边界与协议约定
 
@@ -148,7 +151,9 @@
   - **L2 可靠传输层：** 按 `ChID` 独立维护发送序号与滑动窗口；UART / USB HID / 经典蓝牙 / UDP 启用 `FULL_ARQ`（累积 ACK + 64-bit SACK + 零窗口探测 + 动态 RTO）；TCP 握手自动切换 `TCP_LIGHT` 模式（禁用 L2 单帧超时重传并强制设置 `TCP_NODELAY`），严禁在 TCP 上叠加短超时重传；幂等去重时重复帧绝不重复提交上层，但必须回执最新 ACK。
   - **L3 消息与通道层：** 严格按通道优先级抢占调度（`Ch0` 控制/心跳 > `Ch1` 普通 RPC/长数据 > `Ch2` 大文件流），复用 `FRAG_START` / `FRAG_END` 完成长消息分片重组并限制 `max_msg_size`；不可靠帧（QoS 0）限单帧不拆片，可靠多帧仅首帧前置 4 B 小端 `total_len (uint32)`（单帧 0 额外开销），严禁让大文件流阻塞 `Ch0` 控制指令。
   - **L4 应用业务层：** 内置 8 字节小端 RPC/Push 消息头（`MsgType | Status | CmdID | ReqID`），提供 `request()` / `push()` / `sendFile()`；数百 MB 大文件聚焦单向、单文件串行传输，采用 Macro-Chunk（`.part` + `.meta`）分块校验（`CHUNK_CHECK` CRC32）与整文件 SHA-256 终验，禁止在内存中拼装整文件。
-- **统一日志实现：** Java 端核心层（`l1`/`l2`/`l3`/`l4`）仅通过 `com.signalprotocol.log.ProtocolLogger` 回调输出日志；外层 `transport` 与测试代码统一使用 `com.signalprotocol.log.SpLogger`（基于 `java.util.logging.Logger`），禁止业务代码直调 `System.out.println` 等裸输出。
+- **统一日志实现：**
+  - Java 端核心层（`l1`/`l2`/`l3`/`l4`）仅通过 `com.signalprotocol.log.ProtocolLogger` 回调输出日志；外层 `transport` 与测试代码统一使用 `com.signalprotocol.log.SpLogger`（基于 `java.util.logging.Logger`），禁止业务代码直调 `System.out.println` 等裸输出。
+  - C99 端核心层（`sp_frame.c`/`sp_engine.c`/`sp_endpoint.c`）仅通过 `sp_logger_fn` 回调输出日志；外层平台适配与测试代码统一使用 `sp_log_write` / `sp_log_core_callback`（`sp_platform.h` / `sp_file_local.c`），禁止直调 `printf`。
 - **字节序与编码约定：** 协议线格式统一采用**小端序（Little-Endian）**，帧头校验采用 `CRC-16/CCITT`，负载校验采用 `CRC-32 (IEEE 802.3)`；`Flags` 预留位（`bit 4..7`）必须填 `0`，跨端实现必须与 [`docs/protocol-design.md`](docs/protocol-design.md) 保持字节级 1:1 一致。
 
 ### 已确认的现状（不要主动改动）
